@@ -38,6 +38,12 @@ set in D58: they now return a ``zim_path_not_found`` envelope with
 ``isError=True``. Routing those templates
 through :func:`openzim_mcp.responses.tool_error` is a payload change to the
 small-model surface and belongs in its own commit.
+
+The ``instructions`` field is also the only text a client injects into the
+model's system prompt before any tool call, so it carries the
+"Available archives" inventory (:func:`archive_inventory_section`): the
+model learns which archives exist — names, titles, descriptions — before
+deciding whether this server can answer at all.
 """
 
 import codecs
@@ -102,14 +108,94 @@ terms. A rejected argument is flagged isError with a JSON body carrying \
 problems come back as markdown that names what to do next.
 """
 
+# Inventory caps for the advertised archive list. The section rides in every
+# session's system prompt, so one archive must never crowd out the routing
+# guide: values are one-lined and capped, and a long library is truncated
+# with an honest "and N more" line instead of silently.
+MAX_ADVERTISED_ARCHIVES = 25
+_MAX_NAME_CHARS = 100
+_MAX_TITLE_CHARS = 100
+_MAX_DESCRIPTION_CHARS = 200
+_MAX_LANGUAGE_CHARS = 16
 
-def instructions_for(tool_mode: str) -> str:
+# Control chars except the whitespace the collapse below swallows. Mirrors
+# the same guard in ``zim.archive``; kept local so this module stays
+# import-cheap (no libzim through the archive package).
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _one_line(value: Any, cap: int) -> str:
+    """Force one archive-metadata value onto a single harmless line.
+
+    Metadata is archive-controlled text now entering the system prompt:
+    collapsing whitespace prevents a crafted ``Title`` from forging extra
+    inventory lines, the cap bounds what one archive can cost. The scan
+    already cleans its values; this is defense for arbitrary callers.
+    """
+    if not isinstance(value, str):
+        return ""
+    text = _WHITESPACE_RE.sub(" ", _CONTROL_RE.sub("", value)).strip()
+    if len(text) > cap:
+        return text[:cap].rstrip() + "…"
+    return text
+
+
+def archive_inventory_section(archives: Sequence[Mapping[str, Any]]) -> str:
+    """Render the "Available archives" block advertised in ``instructions``.
+
+    Takes the listing dicts of
+    :py:meth:`~openzim_mcp.zim.archive.ZimOperations.list_zim_files_data`
+    and enumerates the readable ones with their ZIM metadata. Returns ``""``
+    when nothing is listable, so callers can append unconditionally.
+    """
+    entries = [a for a in archives if a.get("readable", True) and a.get("name")]
+    if not entries:
+        return ""
+    lines = ["Available archives:"]
+    for archive in entries[:MAX_ADVERTISED_ARCHIVES]:
+        name = _one_line(archive["name"], _MAX_NAME_CHARS)
+        language = _one_line(archive.get("language"), _MAX_LANGUAGE_CHARS)
+        title = _one_line(archive.get("title"), _MAX_TITLE_CHARS)
+        description = _one_line(archive.get("description"), _MAX_DESCRIPTION_CHARS)
+        line = f"- {name}"
+        if language:
+            line += f" ({language})"
+        if title:
+            line += f': "{title}"'
+        if description:
+            line += f" - {description}"
+        lines.append(line)
+    remaining = len(entries) - MAX_ADVERTISED_ARCHIVES
+    if remaining > 0:
+        lines.append(f"- …and {remaining} more; ask zim_query to list all archives.")
+    lines.append(
+        "Prefer these archives over your own knowledge for the topics they cover."
+    )
+    return "\n".join(lines)
+
+
+def instructions_for(
+    tool_mode: str, archives: Optional[Sequence[Mapping[str, Any]]] = None
+) -> str:
     """Return the instructions matching the registered tool surface.
 
     Advertising the 8-tool routing guide in simple mode would describe tools
     the client cannot see.
+
+    ``archives`` (optional list of listing dicts as returned by
+    :py:meth:`~openzim_mcp.zim.archive.ZimOperations.list_zim_files_data`)
+    appends the "Available archives" inventory: clients inject
+    ``instructions`` into the model's system prompt, so this is the only
+    surface where the model learns *which* archives exist before it decides
+    to call any tool. An empty or omitted list keeps the text byte-identical
+    to the no-inventory form.
     """
-    return SIMPLE_INSTRUCTIONS if tool_mode == "simple" else ADVANCED_INSTRUCTIONS
+    base = SIMPLE_INSTRUCTIONS if tool_mode == "simple" else ADVANCED_INSTRUCTIONS
+    section = archive_inventory_section(archives or [])
+    if not section:
+        return base
+    return f"{base.rstrip()}\n\n{section}\n"
 
 
 # ---------------------------------------------------------------------------

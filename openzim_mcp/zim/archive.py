@@ -793,14 +793,103 @@ class ZimOperations(
         # that and silences the weak-hash warning (bandit B324).
         return hashlib.sha1(blob, usedforsecurity=False).hexdigest()[:16]
 
+    # Per-archive fields surfaced by the directory listing (``list_zim_files``,
+    # ``zim_health.loaded_archives``) and advertised in the server
+    # ``instructions`` inventory. Deliberately a small fixed subset: the full
+    # M-namespace dump stays on ``zim_metadata``.
+    _LISTING_METADATA_KEYS = {
+        "Title": "title",
+        "Description": "description",
+        "Language": "language",
+        "Creator": "creator",
+        "Date": "date",
+        "Tags": "tags",
+    }
+    _LISTING_METADATA_CAP = 200
+    # Control chars except the whitespace the collapse step below swallows.
+    _LISTING_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+    _LISTING_WHITESPACE_RE = re.compile(r"\s+")
+
+    @classmethod
+    def _clean_listing_value(cls, raw: str) -> str:
+        """One-line a metadata value for listing and prompt surfaces.
+
+        Titles and descriptions are archive-controlled text: collapsing
+        whitespace keeps a value from forging extra lines in the
+        ``instructions`` inventory, and the cap keeps a long
+        ``Description`` out of every system prompt. Returns ``""`` for a
+        value with nothing left after cleaning so callers can skip it.
+        """
+        text = cls._LISTING_WHITESPACE_RE.sub(
+            " ", cls._LISTING_CONTROL_RE.sub("", raw)
+        ).strip()
+        if len(text) > cls._LISTING_METADATA_CAP:
+            return text[: cls._LISTING_METADATA_CAP].rstrip() + "…"
+        return text
+
+    def _read_listing_metadata(self, file_path: Path) -> Dict[str, Any]:
+        """Open one archive and read the fixed listing-metadata field set.
+
+        Best-effort by contract: any failure returns whatever was read so far
+        (possibly nothing) — a missing title must never drop an archive from
+        the listing. ZIM metadata lives in the header block, so the reads are
+        cheap (no index touched); still one open per archive, which is why
+        this only ever runs inside the cached :meth:`_scan_zim_files` pass and
+        at server startup (when the cache is cold).
+        """
+        # Late-bound lookup so test patches against
+        # ``openzim_mcp.zim_operations.zim_archive`` apply here too.
+        import openzim_mcp.zim_operations as _zim_ops_shim
+
+        fields: Dict[str, Any] = {}
+        try:
+            with _zim_ops_shim.zim_archive(file_path) as archive:
+                has_new_scheme = getattr(
+                    archive, "has_new_namespace_scheme", False
+                )
+                for meta_key, field in self._LISTING_METADATA_KEYS.items():
+                    try:
+                        raw = (
+                            self._read_new_scheme_metadata_raw(archive, meta_key)
+                            if has_new_scheme
+                            else self._read_old_scheme_metadata_raw(archive, meta_key)
+                        )
+                    except Exception as e:
+                        logger.debug(
+                            f"Listing metadata '{meta_key}' not available for "
+                            f"{file_path}: {e}"
+                        )
+                        continue
+                    if raw:
+                        cleaned = self._clean_listing_value(raw)
+                        if cleaned:
+                            fields[field] = cleaned
+                try:
+                    fields["article_count"] = int(archive.article_count)
+                except Exception as e:
+                    logger.debug(f"article_count read failed for {file_path}: {e}")
+        except Exception as e:
+            # Signature-probed readable but unopenable (racing replacement,
+            # NFS hiccup): list the file without metadata, like before.
+            logger.debug(f"Listing metadata read failed for {file_path}: {e}")
+        return fields
+
     def _scan_zim_files(  # NOSONAR(python:S3776)
-        self, grouped: List[Tuple[Path, List[Path]]]
+        self, grouped: List[Tuple[Path, List[Path]]], quiet: bool = False
     ) -> List[Dict[str, Any]]:
         """Build the structured listing from the shared glob walk (uncached).
 
         Takes the ``(directory, candidate_paths)`` pairs from
         :meth:`_glob_zim_paths` so the tree is not re-globbed here.
+
+        ``quiet`` downgrades the per-file operator notices (unreadable
+        archives, bad symlinks, stat failures) from WARNING to INFO. Used by
+        the startup instructions inventory: the findings belong in the
+        listing payload, and the interactive scan that shares this cache
+        still surfaces them at WARNING where an operator is looking. The
+        produced entries are identical either way, so one cache serves both.
         """
+        log = logger.info if quiet else logger.warning
         logger.info(
             f"Searching for ZIM files in {len(self.config.allowed_directories)} "
             "directories:"
@@ -836,10 +925,10 @@ class ZimOperations(
                     try:
                         resolved = file_path.resolve()
                     except OSError as e:
-                        logger.warning(f"Could not resolve {file_path}: {e}; skipping")
+                        log(f"Could not resolve {file_path}: {e}; skipping")
                         continue
                     if not resolved.is_relative_to(allowed_root):
-                        logger.warning(
+                        log(
                             f"Skipping {file_path}: resolved path "
                             f"{resolved} is outside allowed root {allowed_root}"
                         )
@@ -868,45 +957,58 @@ class ZimOperations(
                             denied = zim_signature_error(file_path)
                             if denied is not None:
                                 entry["warning"] = DENIED_ZIM_WARNING
-                                logger.warning(f"{file_path} cannot be read: {denied}")
+                                log(f"{file_path} cannot be read: {denied}")
                             else:
                                 # Truncated download vs never-an-archive: the
                                 # remedies are opposite, so the warning says
                                 # which one this is.
                                 entry["warning"] = unreadable_zim_warning(file_path)
-                                logger.warning(
+                                log(
                                     f"{file_path} cannot be opened as an archive; "
                                     f"listed as unreadable: {entry['warning']}"
                                 )
+                        else:
+                            entry.update(self._read_listing_metadata(file_path))
                         all_zim_files.append(entry)
                     except OSError as e:
-                        logger.warning(f"Error reading file stats for {file_path}: {e}")
+                        log(f"Error reading file stats for {file_path}: {e}")
             except Exception as e:
                 logger.error(f"Error processing directory {directory}: {e}")
 
         return all_zim_files
 
     def list_zim_files_data(
-        self, name_filter: Optional[str] = None
+        self, name_filter: Optional[str] = None, quiet: bool = False
     ) -> List[Dict[str, Any]]:
         """List all ZIM files in allowed directories as structured data.
 
         The directory scan is cached once. Filtering is applied in-memory
-        against the cached list, so distinct filters share a single cache slot.
+        against the cached list, so distinct filters share a single cache
+        slot. ``quiet`` only affects logging (see :meth:`_scan_zim_files`);
+        the cached listing is identical either way.
 
         Args:
             name_filter: Optional case-insensitive substring; only files whose
                 filename contains it are returned. Surrounding whitespace is
                 ignored. Empty/None disables filtering.
+            quiet: Log per-file operator notices at INFO instead of WARNING
+                (startup inventory pass; see :meth:`_scan_zim_files`).
 
         Returns:
             List of dictionaries containing ZIM file information.
             Each dict has: name, path, directory, size, size_bytes, modified,
-            readable — plus ``warning`` when ``readable`` is False.
+            readable — plus ``warning`` when ``readable`` is False, and
+            ``title`` / ``description`` / ``language`` / ``creator`` /
+            ``date`` / ``tags`` / ``article_count`` for readable archives
+            whose metadata carries them (best-effort: absent on read
+            failure).
         """
-        # Cache key bumped to v2c when the per-file dict gained the
-        # ``readable`` / ``warning`` signature-probe fields, so a persisted
-        # v2b listing (no marker) can't be served as if it had been probed.
+        # Cache key bumped to v2d when the per-file dict gained the
+        # listing-metadata fields (title/description/language/...), so a
+        # persisted v2c listing (no metadata) can't be served as if enriched.
+        # Was bumped to v2c when the dict gained the ``readable`` /
+        # ``warning`` signature-probe fields, so a persisted v2b listing (no
+        # marker) can't be served as if it had been probed.
         #
         # The directory signature is folded into the key so that adding,
         # removing, or renaming a ``.zim`` file at runtime invalidates the
@@ -916,13 +1018,13 @@ class ZimOperations(
         # the cache rather than rescanning. The tree is globbed once here
         # and reused for both the signature and (on a miss) the scan.
         grouped = self._glob_zim_paths()
-        cache_key = f"zim_files_list_data_v2c:{self._zim_dir_signature(grouped)}"
+        cache_key = f"zim_files_list_data_v2d:{self._zim_dir_signature(grouped)}"
         cached_result = self.cache.get(cache_key)
         if cached_result is not None:
             logger.debug("Returning cached ZIM files list data")
             all_zim_files: List[Dict[str, Any]] = cached_result
         else:
-            all_zim_files = self._scan_zim_files(grouped)
+            all_zim_files = self._scan_zim_files(grouped, quiet=quiet)
             self.cache.set(cache_key, all_zim_files)
             logger.info(f"Listed {len(all_zim_files)} ZIM files")
 

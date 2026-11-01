@@ -3,6 +3,7 @@
 import ipaddress
 import logging
 import os
+import threading
 from typing import Any, Literal, Optional
 
 from mcp.types import Icon
@@ -18,7 +19,11 @@ from .error_messages import (
     get_error_config,
 )
 from .exceptions import OpenZimMcpConfigurationError
-from .instructions import report_instructions, resolve_instructions
+from .instructions import (
+    archive_inventory_section,
+    report_instructions,
+    resolve_instructions,
+)
 from .mcp_envelope import EnvelopeAwareMCPServer
 from .rate_limiter import RateLimiter
 from .sdk_compat import install_ping_keepalive_shim
@@ -368,6 +373,13 @@ class OpenZimMcpServer:
 
             self.subscription_bus = InMemorySubscriptionBus()
 
+        # Advertised archive inventory: ``instructions`` rides into the
+        # client's system prompt on discovery, so the model learns *which*
+        # archives exist before it calls any tool. The listing scan must not
+        # run on the thread that will host the event loop — ``__init__`` is
+        # routinely called from an async context (tests, library embeds) —
+        # so it goes to a daemon thread (see ``_refresh_advertised_
+        # instructions``) and ``run()`` waits for it before serving.
         # ``website_url`` and ``icons`` ride in ``serverInfo``. Without them a
         # registry listing or client UI has nothing to show beyond a bare name
         # string. Both are served over https from the published docs site: an
@@ -418,6 +430,12 @@ class OpenZimMcpServer:
             environ=os.environ,
         )
 
+        self._inventory_thread = threading.Thread(
+            target=self._refresh_advertised_instructions,
+            name="openzim-mcp-inventory",
+            daemon=True,
+        )
+        self._inventory_thread.start()
         logger.info(
             f"OpenZIM MCP server initialized successfully in {config.tool_mode} mode"
         )
@@ -502,6 +520,70 @@ class OpenZimMcpServer:
         from .topic_preprocessing import auto_select_zim_file
 
         return auto_select_zim_file(self.zim_operations)
+
+    def _refresh_advertised_instructions(self) -> None:
+        """Background inventory pass: scan once, then swap in the richer text.
+
+        Runs on the inventory thread, never the event loop: the listing scan
+        re-walks every allowed directory (same off-the-loop policy the
+        completion handler obeys via ``asyncio.to_thread``). The swap is a
+        plain attribute write — the SDK re-reads ``instructions`` on every
+        ``initialize``/``server/discover`` — so a client that discovers
+        before this pass completes gets the text without the inventory and
+        the next one gets it appended. ``run()`` waits for the thread before
+        serving so the normal deployments never hit that window.
+
+        The section rides on whatever :func:`resolve_instructions` produced
+        (#479), operator text and ``{{default}}`` expansion included: the
+        inventory is a discovery result, not part of the routing guide the
+        operator replaced.
+        """
+        try:
+            files = self._advertised_archives()
+            base = self.server_instructions.text
+            section = archive_inventory_section(files)
+            self.mcp._lowlevel_server.instructions = (
+                f"{base.rstrip()}\n\n{section}\n" if section else base
+            )
+        except Exception as e:  # pragma: no cover - _advertised_archives is best-effort
+            logger.warning(
+                f"Advertised archive inventory failed; keeping base instructions: {e}"
+            )
+
+    def wait_for_inventory(self, timeout: float = 30.0) -> bool:
+        """Block until the advertised-inventory pass finished, or timed out.
+
+        Called by ``run()`` before the transport starts: the scan belongs off
+        the event loop, but serving before the inventory lands would make the
+        first connected clients see the base guide only. A timeout is not an
+        error — a hung network mount must not wedge startup; the thread keeps
+        running and the inventory advertises itself as soon as it can.
+        """
+        self._inventory_thread.join(timeout)
+        return not self._inventory_thread.is_alive()
+
+    def _advertised_archives(self) -> list[dict[str, Any]]:
+        """Readable archive inventory advertised in the ``instructions``.
+
+        Same listing the tools expose (cached by
+        :py:meth:`ZimOperations.list_zim_files_data`), unreadable files
+        dropped: advertising a garbage ``.zim`` as an available knowledge
+        base invites the model to search a file that can never answer. The
+        operator still sees it in ``zim_health`` / ``list_zim_files``.
+        Quiet: an unreadable file is an operator finding for the interactive
+        listing (WARNING there), not for this prompt-building pass — INFO
+        keeps ``run()``-time startup logs clean, which protocol tests treat
+        as an invariant. Best-effort: a listing failure degrades to an empty
+        inventory.
+        """
+        try:
+            files = self.zim_operations.list_zim_files_data(quiet=True)
+        except Exception as e:
+            logger.warning(
+                f"Could not build the advertised archive inventory: {e}"
+            )
+            return []
+        return [f for f in files if f.get("readable", True)]
 
     def _register_tools(self) -> None:
         """Register MCP tools via the Phase F orchestrator.
@@ -594,6 +676,13 @@ class OpenZimMcpServer:
             )
 
         logger.info(f"Starting OpenZIM MCP server with transport: {transport}")
+        # First discovery must already carry the archive inventory; the scan
+        # ran on its own thread since __init__ (off the event-loop policy).
+        if not self.wait_for_inventory():
+            logger.info(
+                "Archive inventory still running; first clients get base "
+                "instructions until it completes"
+            )
         try:
             if transport == "streamable-http":
                 from . import http_app

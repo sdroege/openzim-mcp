@@ -156,6 +156,18 @@ class FileSummary(TypedDict):
     # as a loaded archive.
     readable: NotRequired[bool]
     warning: NotRequired[str]
+    # Listing metadata, read from the archive header at scan time
+    # (best-effort: absent when the archive fails to open or the key is
+    # missing). These are the routing signals a model needs to pick an
+    # archive — the full M-namespace dump stays on ``zim_metadata``.
+    # Values are whitespace-collapsed and capped at 200 chars.
+    title: NotRequired[str]
+    description: NotRequired[str]
+    language: NotRequired[str]
+    creator: NotRequired[str]
+    date: NotRequired[str]
+    tags: NotRequired[str]
+    article_count: NotRequired[int]
 
 
 class RelatedArticle(TypedDict):

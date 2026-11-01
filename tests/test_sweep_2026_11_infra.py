@@ -559,9 +559,9 @@ class TestListingFollowsAFileChangedInPlace:
         scans: list[int] = []
         real_scan = ops._scan_zim_files
 
-        def counting(grouped: Any) -> Any:
+        def counting(grouped: Any, quiet: bool = False) -> Any:
             scans.append(1)
-            return real_scan(grouped)
+            return real_scan(grouped, quiet=quiet)
 
         monkeypatch.setattr(ops, "_scan_zim_files", counting)
 
